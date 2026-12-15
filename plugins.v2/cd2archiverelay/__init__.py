@@ -1,6 +1,8 @@
 import hashlib
 import math
 import os
+if not hasattr(os, "process_cpu_count"):
+    os.process_cpu_count = os.cpu_count
 import shutil
 import sys
 import threading
@@ -80,7 +82,7 @@ class CD2ArchiveRelay(_PluginBase):
     # 插件图标
     plugin_icon = "refresh2.png"
     # 插件版本
-    plugin_version = "2.1.0"
+    plugin_version = "2.2.0"
     # 插件作者
     plugin_author = "noway2004"
     # 作者主页
@@ -119,6 +121,18 @@ class CD2ArchiveRelay(_PluginBase):
     _running_tasks: Dict[str, Dict[str, Any]] = {}
     _queued_tasks: Dict[str, Dict[str, Any]] = {}
     _legacy_tracked: Dict[str, Tuple[Tuple[int, int, int], float]] = {}
+    _rapid_pool: Optional[ThreadPoolExecutor] = None
+    _oss_pool: Optional[ThreadPoolExecutor] = None
+    _order_seq: int = 0
+
+    @classmethod
+    def _ensure_pools(cls) -> Tuple[ThreadPoolExecutor, ThreadPoolExecutor]:
+        with cls._state_lock:
+            if cls._rapid_pool is None:
+                cls._rapid_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="cd2-rapid")
+            if cls._oss_pool is None:
+                cls._oss_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="cd2-oss")
+            return cls._rapid_pool, cls._oss_pool
 
     def init_plugin(self, config: dict = None):
         if config:
@@ -251,29 +265,42 @@ class CD2ArchiveRelay(_PluginBase):
             legacy_copy = dict(self._legacy_tracked)
             active_keys = set(self._running_tasks.keys()) | set(self._queued_tasks.keys())
 
-        running_raw.sort(key=lambda x: (x.get("started_at", 0.0), x.get("name", "")))
+        running_raw.sort(key=lambda x: (0 if x.get("lane") == "rapid" else 1, x.get("started_at", 0.0), x.get("name", "")))
         running_items: List[Dict[str, Any]] = []
         for item in running_raw:
             elapsed = max(0.0, now_wall - float(item.get("started_at") or now_wall))
+            lane_tag = "秒传通道" if item.get("lane") == "rapid" else "直传通道"
             running_items.append({
                 "state": "running",
                 "name": item.get("name", ""),
                 "size": item.get("size", ""),
                 "stage": item.get("stage", "处理中"),
                 "percent": round(float(item.get("percent") or 0.0), 1),
-                "detail": f"{item.get('stage', '处理中')} · 已耗时 {elapsed:.0f}s",
+                "detail": f"[{lane_tag}] {item.get('stage', '处理中')} · 已耗时 {elapsed:.0f}s",
             })
 
-        queued_raw.sort(key=lambda x: (x.get("order", 0), x.get("queued_at", 0.0), x.get("name", "")))
+        rapid_q = [x for x in queued_raw if x.get("lane", "rapid") == "rapid"]
+        oss_q = [x for x in queued_raw if x.get("lane") == "oss"]
+        rapid_q.sort(key=lambda x: (x.get("order", 0), x.get("queued_at", 0.0), x.get("name", "")))
+        oss_q.sort(key=lambda x: (x.get("order", 0), x.get("queued_at", 0.0), x.get("name", "")))
         waiting_items: List[Dict[str, Any]] = []
-        for idx, item in enumerate(queued_raw, 1):
+        for idx, item in enumerate(rapid_q, 1):
             waiting_items.append({
                 "state": "waiting",
                 "name": item.get("name", ""),
                 "size": item.get("size", ""),
-                "stage": "排队中",
+                "stage": "秒传排队",
                 "percent": 0.0,
-                "detail": f"队列第 {idx} 位 · 等待空闲线程",
+                "detail": f"秒传通道第 {idx} 位 · 等待秒传线程",
+            })
+        for idx, item in enumerate(oss_q, 1):
+            waiting_items.append({
+                "state": "waiting",
+                "name": item.get("name", ""),
+                "size": item.get("size", ""),
+                "stage": "直传排队",
+                "percent": 0.0,
+                "detail": f"直传通道第 {idx} 位 · 等待直传线程（不阻塞秒传）",
             })
 
         # Also inspect source_dir on disk for retry-waiting or newly arrived files not yet in pool
@@ -499,8 +526,10 @@ class CD2ArchiveRelay(_PluginBase):
         except OSError:
             pass
 
-    def _process_single_file(self, fp: Path, root: Path, force_now: bool = False):
+    def _process_rapid_file(self, fp: Path, root: Path, force_now: bool = False):
+        """快车道：仅执行 SHA1 与 115 秒传校验；达兜底阈值后立即移交 OSS 独立线程池，不阻塞新文件秒传。"""
         key = str(fp)
+        handed_to_oss = False
         try:
             if not fp.is_file():
                 return
@@ -518,6 +547,7 @@ class CD2ArchiveRelay(_PluginBase):
                 self._queued_tasks.pop(key, None)
                 self._running_tasks[key] = {
                     "key": key,
+                    "lane": "rapid",
                     "name": fp.name,
                     "size_bytes": st.st_size,
                     "size": _fmt_size(st.st_size),
@@ -593,11 +623,67 @@ class CD2ArchiveRelay(_PluginBase):
                 )
                 return
 
-            logger.info(f"【115秒传接力】连续 {fails} 次未命中秒传，启用 OSS 直传兜底: {fp.name}")
+            # 移交独立 OSS 直传线程池，立刻释放秒传快车道线程
+            _, oss_pool = self._ensure_pools()
+            with self._state_lock:
+                self._running_tasks.pop(key, None)
+                CD2ArchiveRelay._order_seq += 1
+                self._queued_tasks[key] = {
+                    "key": key,
+                    "lane": "oss",
+                    "name": fp.name,
+                    "size_bytes": fsize,
+                    "size": _fmt_size(fsize),
+                    "queued_at": time.time(),
+                    "order": CD2ArchiveRelay._order_seq,
+                }
+            oss_pool.submit(self._process_oss_file, fp, root, sha1, fsize, fails)
+            handed_to_oss = True
+            logger.info(f"【115秒传接力】连续 {fails} 次未命中秒传，已移交独立 OSS 直传通道: {fp.name}")
+
+        except Exception as e:
+            logger.error(f"【115秒传接力】处理 {fp.name} 出错: {e}")
+            with self._state_lock:
+                rstate = self._retry_state.get(key) or {"fails": 0}
+                self._retry_state[key] = {"fails": rstate["fails"] + 1, "next_try": time.time() + self._retry_interval}
+        finally:
+            if not handed_to_oss:
+                with self._state_lock:
+                    self._running_tasks.pop(key, None)
+                    self._queued_tasks.pop(key, None)
+                    self._in_progress.discard(key)
+
+    def _process_oss_file(self, fp: Path, root: Path, sha1: str, fsize: int, fails: int):
+        """慢车道：独立线程池执行 OSS 直传或 CD2 兜底，完全不阻塞秒传快车道。"""
+        key = str(fp)
+        try:
+            if not fp.is_file():
+                return
+            with self._state_lock:
+                self._queued_tasks.pop(key, None)
+                self._running_tasks[key] = {
+                    "key": key,
+                    "lane": "oss",
+                    "name": fp.name,
+                    "size_bytes": fsize,
+                    "size": _fmt_size(fsize),
+                    "stage": "OSS 直传",
+                    "percent": 0.0,
+                    "done_bytes": 0,
+                    "total_bytes": fsize,
+                    "started_at": time.time(),
+                    "updated_at": time.time(),
+                }
+
+            client, pid = self._get_client_and_pid()
+            if not client or not pid:
+                logger.warning("【115秒传接力】未配置 115 Cookie，跳过 OSS 直传")
+                return
+
+            logger.info(f"【115秒传接力】[直传通道] 开始 OSS 直传兜底: {fp.name}")
             t_up0 = time.time()
             uploaded_ok = False
             mode_used = "OSS直传"
-            self._update_running(key, stage="OSS 直传", percent=0.0, done_bytes=0, total_bytes=fsize)
 
             def on_oss_progress(done: int, total: int):
                 pct = min(99.5, (done / max(1, total)) * 100.0)
@@ -619,14 +705,17 @@ class CD2ArchiveRelay(_PluginBase):
 
             if not uploaded_ok and self._fallback_cd2_dir:
                 cd2_dst_dir = Path(self._fallback_cd2_dir)
-                if cd2_dst_dir.is_dir():
-                    mode_used = "CD2兜底"
-                    self._update_running(key, stage="CD2 兜底", percent=0.0, done_bytes=0, total_bytes=fsize)
-                    tmp_dst = cd2_dst_dir / f".{fp.name}.uploading"
-                    final_dst = cd2_dst_dir / fp.name
-                    self._copy_with_progress(fp, tmp_dst, fsize, key)
-                    os.replace(tmp_dst, final_dst)
-                    uploaded_ok = True
+                try:
+                    if cd2_dst_dir.is_dir():
+                        mode_used = "CD2兜底"
+                        self._update_running(key, stage="CD2 兜底", percent=0.0, done_bytes=0, total_bytes=fsize)
+                        tmp_dst = cd2_dst_dir / f".{fp.name}.uploading"
+                        final_dst = cd2_dst_dir / fp.name
+                        self._copy_with_progress(fp, tmp_dst, fsize, key)
+                        os.replace(tmp_dst, final_dst)
+                        uploaded_ok = True
+                except OSError as cd2_err:
+                    logger.warning(f"【115秒传接力】CD2 兜底异常 ({fp.name}): {cd2_err}")
 
             if uploaded_ok:
                 self._update_running(key, stage=f"{mode_used}完成", percent=100.0)
@@ -648,10 +737,9 @@ class CD2ArchiveRelay(_PluginBase):
                 self._record_history(fp.name, fsize, "兜底失败", "稍后重试")
 
         except Exception as e:
-            logger.error(f"【115秒传接力】处理 {fp.name} 出错: {e}")
+            logger.error(f"【115秒传接力】[直传通道] 处理 {fp.name} 出错: {e}")
             with self._state_lock:
-                rstate = self._retry_state.get(key) or {"fails": 0}
-                self._retry_state[key] = {"fails": rstate["fails"] + 1, "next_try": time.time() + self._retry_interval}
+                self._retry_state[key] = {"fails": fails + 1, "next_try": time.time() + self._retry_interval}
         finally:
             with self._state_lock:
                 self._running_tasks.pop(key, None)
@@ -663,11 +751,16 @@ class CD2ArchiveRelay(_PluginBase):
             return
         src_dir = Path(self._legacy_cd2_src)
         dst_dir = Path(self._fallback_cd2_dir)
-        if not src_dir.is_dir() or not dst_dir.is_dir():
+        try:
+            if not src_dir.is_dir() or not dst_dir.is_dir():
+                return
+            entries = sorted(src_dir.iterdir(), key=lambda x: x.name)
+        except OSError as e:
+            logger.warning(f"【115秒传接力】旧中转目录暂不可访问，跳过本轮清尾: {e}")
             return
         now = time.monotonic()
         seen = set()
-        for entry in sorted(src_dir.iterdir(), key=lambda x: x.name):
+        for entry in entries:
             name = entry.name
             if name.startswith(".") or name.lower().endswith(SKIP_SUFFIXES):
                 continue
@@ -713,8 +806,7 @@ class CD2ArchiveRelay(_PluginBase):
             if not root.is_dir():
                 return
 
-            candidates: List[Path] = []
-            order_idx = 0
+            candidates: List[Tuple[int, str, Path]] = []
             for dirpath, _, filenames in os.walk(root):
                 for fn in sorted(filenames):
                     if fn.startswith(".") or fn.lower().endswith(SKIP_SUFFIXES):
@@ -733,30 +825,43 @@ class CD2ArchiveRelay(_PluginBase):
                         rstate = self._retry_state.get(key)
                         if rstate and not force_now and time.time() < rstate.get("next_try", 0):
                             continue
+                        fails_so_far = int(rstate.get("fails", 0)) if rstate else 0
                         self._in_progress.add(key)
-                        order_idx += 1
+                        CD2ArchiveRelay._order_seq += 1
                         self._queued_tasks[key] = {
                             "key": key,
+                            "lane": "rapid",
                             "name": fn,
                             "size_bytes": st.st_size,
                             "size": _fmt_size(st.st_size),
                             "queued_at": time.time(),
-                            "order": order_idx,
+                            "order": CD2ArchiveRelay._order_seq,
                         }
-                    candidates.append(fp)
+                    candidates.append((fails_so_far, fn, fp))
 
             if not candidates:
                 return
 
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                for fp in candidates:
-                    pool.submit(self._process_single_file, fp, root, force_now)
+            # 新文件（fails=0）优先插队进入秒传快车道，避免被多轮未命中的文件拖后
+            candidates.sort(key=lambda x: (x[0], x[1]))
+            rapid_pool, _ = self._ensure_pools()
+            for _, _, fp in candidates:
+                rapid_pool.submit(self._process_rapid_file, fp, root, force_now)
         finally:
             self._scan_lock.release()
 
     def stop_service(self):
         with self._state_lock:
+            rp, op = CD2ArchiveRelay._rapid_pool, CD2ArchiveRelay._oss_pool
+            CD2ArchiveRelay._rapid_pool = None
+            CD2ArchiveRelay._oss_pool = None
             self._legacy_tracked.clear()
             self._running_tasks.clear()
             self._queued_tasks.clear()
             self._in_progress.clear()
+        for pool in (rp, op):
+            if pool is not None:
+                try:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                except Exception:
+                    pass
